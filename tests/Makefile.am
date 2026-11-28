@@ -37,6 +37,9 @@ check_PROGRAMS += chk_version \
 
 TESTS += chk_version
 
+check_PROGRAMS += test_strict_keys
+TESTS += test_strict_keys
+
 check_PROGRAMS += chk_version \
 	cr_obj_multi
 

@@ -839,7 +839,8 @@ redo_char:
 				}
 				saved_state = fjson_tokener_state_finish;
 				state = fjson_tokener_state_eatws;
-			} else if (c == '"' || c == '\'') {
+			} else if (c == '"' || (c == '\'' && !(tok->flags & FJSON_TOKENER_STRICT))) {
+				/* Javid Khan/json-c: 890efe91ae8862b29385823a94e2ca1217ee461d. */
 				tok->quote_char = c;
 				printbuf_reset(tok->pb);
 				state = fjson_tokener_state_object_field;
