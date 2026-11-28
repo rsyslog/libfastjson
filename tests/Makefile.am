@@ -37,6 +37,13 @@ check_PROGRAMS += chk_version \
 
 TESTS += chk_version
 
+check_PROGRAMS += test_serialization_errors
+TESTS += test_serialization_errors
+# Compile real library sources with printbuf-only allocation fault injection.
+test_serialization_errors_SOURCES = test_serialization_errors.c ../json_object.c ../json_tokener.c \
+	../json_util.c ../json_print.c ../json_object_iterator.c ../arraylist.c ../debug.c
+test_serialization_errors_LDADD = -lm
+
 check_PROGRAMS += chk_version \
 	cr_obj_multi
 

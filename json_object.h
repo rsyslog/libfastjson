@@ -286,7 +286,7 @@ extern size_t fjson_object_write_ext(struct fjson_object *obj, int flags, FILE *
  * next call or be used concurrently.
  *
  * @param obj the fjson_object instance
- * @returns a string in JSON format
+ * @returns a string in JSON format, or NULL on allocation/formatting failure
  */
 extern const char* fjson_object_to_json_string(struct fjson_object *obj);
 
@@ -300,7 +300,7 @@ extern const char* fjson_object_to_json_string(struct fjson_object *obj);
  *
  * @param obj the fjson_object instance
  * @param flags formatting options, see FJSON_TO_STRING_PRETTY and other constants
- * @returns a string in JSON format
+ * @returns a string in JSON format, or NULL on allocation/formatting failure
  */
 extern const char* fjson_object_to_json_string_ext(struct fjson_object *obj, int
 flags);

@@ -22,6 +22,8 @@ struct printbuf {
 	char *buf;
 	int bpos;
 	int size;
+	/* Internal, sticky until reset: never return a partial serialization. */
+	int error;
 };
 
 extern struct printbuf*
@@ -39,6 +41,7 @@ printbuf_memappend(struct printbuf *p, const char *buf, int size);
 
 #define printbuf_memappend_fast(p, bufptr, bufsize)          \
 do {                                                         \
+	if ((p)->error) break;                                    \
 	if ((p->size - p->bpos) > bufsize) {                 \
 		memcpy(p->buf + p->bpos, (bufptr), bufsize); \
 		p->bpos += bufsize;                          \
