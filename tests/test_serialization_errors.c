@@ -23,9 +23,19 @@ static void *test_realloc(void *ptr, size_t size)
 		return NULL;
 	return realloc(ptr, size);
 }
+static int malloc_count;
+static int malloc_fail_at;
+static void *test_malloc(size_t size)
+{
+	if (++malloc_count == malloc_fail_at)
+		return NULL;
+	return malloc(size);
+}
+#define malloc test_malloc
 #define realloc test_realloc
 #include "../printbuf.c"
 #undef realloc
+#undef malloc
 
 static struct fjson_object *document(void)
 {
@@ -152,8 +162,25 @@ static void test_parser_buffer_failure(void)
 	}
 }
 
+static void test_parser_allocation_failure(void)
+{
+	for (int n = 1; n <= 2; ++n) {
+		malloc_count = 0; malloc_fail_at = n;
+		CHECK(fjson_tokener_new() == NULL);
+		malloc_count = 0;
+		enum fjson_tokener_error error = fjson_tokener_success;
+		CHECK(fjson_tokener_parse_verbose("{}", &error) == NULL);
+		CHECK(error == fjson_tokener_error_size);
+	}
+	malloc_fail_at = 0;
+	struct fjson_object *obj = fjson_tokener_parse("{}");
+	CHECK(obj != NULL);
+	fjson_object_put(obj);
+}
+
 int main(void)
 {
+	test_parser_allocation_failure();
 	test_serialization();
 	test_parser_buffer_failure();
 	return 0;

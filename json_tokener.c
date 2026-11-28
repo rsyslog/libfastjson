@@ -116,6 +116,11 @@ struct fjson_tokener *fjson_tokener_new_ex(int depth)
 		return NULL;
 	}
 	tok->pb = printbuf_new();
+	if (!tok->pb) {
+		free(tok->stack);
+		free(tok);
+		return NULL;
+	}
 	tok->max_depth = depth;
 	fjson_tokener_reset(tok);
 	return tok;
@@ -178,8 +183,10 @@ fjson_tokener_parse_verbose(const char *const str,
 	struct fjson_object *obj;
 
 	tok = fjson_tokener_new();
-	if (!tok)
+	if (!tok) {
+		*error = fjson_tokener_error_size;
 		return NULL;
+	}
 	obj = fjson_tokener_parse_ex(tok, str, -1);
 	*error = tok->err;
 	if (tok->err != fjson_tokener_success) {
@@ -945,7 +952,7 @@ out:
 			tok->err = fjson_tokener_error_parse_eof;
 	}
 	/* Preserve the buffer failure even when the append encountered EOF. */
-	if (tok->pb->error)
+	if (tok->pb && tok->pb->error)
 		tok->err = fjson_tokener_error_size;
 #ifdef HAVE_SETLOCALE
 	setlocale(LC_NUMERIC, oldlocale);
