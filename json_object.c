@@ -253,9 +253,13 @@ const char* fjson_object_to_json_string_ext(struct fjson_object *jso, int flags)
 
 	printbuf_reset(jso->_pb);
 
-	jso->_to_json_string(jso, jso->_pb, 0, flags);
+	if (jso->_to_json_string(jso, jso->_pb, 0, flags) < 0)
+		return NULL;
 
 	printbuf_terminate_string(jso->_pb);
+	/* Error propagation inspired by Nabiha's json-c commit d2ce61eb214e4dac14b76b10de32a1cb7186d7ad. */
+	if (jso->_pb->error)
+		return NULL;
 	return jso->_pb->buf;
 }
 
