@@ -81,7 +81,7 @@ const char *fjson_tokener_errors[15] = {
 	"object value separator ',' expected",
 	"invalid string sequence",
 	"expected comment",
-	"buffer size overflow"
+	"buffer allocation or size limit failure"
 };
 
 const char *fjson_tokener_error_desc(enum fjson_tokener_error jerr)
@@ -157,6 +157,8 @@ void fjson_tokener_reset(struct fjson_tokener *const tok)
 		fjson_tokener_reset_level(tok, i);
 	tok->depth = 0;
 	tok->err = fjson_tokener_success;
+	if (tok->pb)
+		printbuf_reset(tok->pb);
 }
 
 struct fjson_object * __attribute__((nonnull(1)))
@@ -231,6 +233,16 @@ fjson_tokener_parse_verbose(const char *const str,
 #define ADVANCE_CHAR(str, tok) \
 	( ++(str), ((tok)->char_offset)++, c)
 
+
+/* Never consume an incomplete token after buffer growth fails. */
+#define TOKENER_APPEND(pb, data, size) do { \
+	printbuf_memappend_fast(pb, data, size); \
+	if ((pb)->error) { \
+		tok->err = fjson_tokener_error_size; \
+		goto out; \
+	} \
+} while (0)
+
 /* End optimization macro defs */
 
 struct fjson_object *fjson_tokener_parse_ex(struct fjson_tokener *tok, const char *str, int len)
@@ -275,7 +287,7 @@ redo_char:
 			}
 			if (c == '/' && !(tok->flags & FJSON_TOKENER_STRICT)) {
 				printbuf_reset(tok->pb);
-				printbuf_memappend_fast(tok->pb, &c, 1);
+				TOKENER_APPEND(tok->pb, &c, 1);
 				state = fjson_tokener_state_comment_start;
 			} else {
 				state = saved_state;
@@ -366,7 +378,7 @@ redo_char:
 				size_t size_inf;
 				int is_negative = 0;
 
-				printbuf_memappend_fast(tok->pb, &c, 1);
+				TOKENER_APPEND(tok->pb, &c, 1);
 				size_inf = fjson_min(tok->st_pos + 1, fjson_inf_str_len);
 				char *infbuf = tok->pb->buf;
 				if (*infbuf == '-') {
@@ -394,7 +406,7 @@ redo_char:
 			{
 				int size;
 				int size_nan;
-				printbuf_memappend_fast(tok->pb, &c, 1);
+				TOKENER_APPEND(tok->pb, &c, 1);
 				size = fjson_min(tok->st_pos + 1, fjson_null_str_len);
 				size_nan = fjson_min(tok->st_pos + 1, fjson_nan_str_len);
 				if ((!(tok->flags & FJSON_TOKENER_STRICT) &&
@@ -434,7 +446,7 @@ redo_char:
 				tok->err = fjson_tokener_error_parse_comment;
 				goto out;
 			}
-			printbuf_memappend_fast(tok->pb, &c, 1);
+			TOKENER_APPEND(tok->pb, &c, 1);
 			break;
 
 		case fjson_tokener_state_comment:
@@ -443,11 +455,11 @@ redo_char:
 				const char *case_start = str;
 				while (c != '*') {
 					if (!ADVANCE_CHAR(str, tok) || !PEEK_CHAR(c, tok)) {
-						printbuf_memappend_fast(tok->pb, case_start, str - case_start);
+						TOKENER_APPEND(tok->pb, case_start, str - case_start);
 						goto out;
 					}
 				}
-				printbuf_memappend_fast(tok->pb, case_start, 1 + str - case_start);
+				TOKENER_APPEND(tok->pb, case_start, 1 + str - case_start);
 				state = fjson_tokener_state_comment_end;
 			}
 			break;
@@ -458,18 +470,18 @@ redo_char:
 				const char *case_start = str;
 				while (c != '\n') {
 					if (!ADVANCE_CHAR(str, tok) || !PEEK_CHAR(c, tok)) {
-						printbuf_memappend_fast(tok->pb, case_start, str - case_start);
+						TOKENER_APPEND(tok->pb, case_start, str - case_start);
 						goto out;
 					}
 				}
-				printbuf_memappend_fast(tok->pb, case_start, str - case_start);
+				TOKENER_APPEND(tok->pb, case_start, str - case_start);
 				MC_DEBUG("fjson_tokener_comment: %s\n", tok->pb->buf);
 				state = fjson_tokener_state_eatws;
 			}
 			break;
 
 		case fjson_tokener_state_comment_end:
-			printbuf_memappend_fast(tok->pb, &c, 1);
+			TOKENER_APPEND(tok->pb, &c, 1);
 			if (c == '/') {
 				MC_DEBUG("fjson_tokener_comment: %s\n", tok->pb->buf);
 				state = fjson_tokener_state_eatws;
@@ -484,19 +496,19 @@ redo_char:
 				const char *case_start = str;
 				while (1) {
 					if (c == tok->quote_char) {
-						printbuf_memappend_fast(tok->pb, case_start, str - case_start);
+						TOKENER_APPEND(tok->pb, case_start, str - case_start);
 						current = fjson_object_new_string_len(tok->pb->buf, tok->pb->bpos);
 						saved_state = fjson_tokener_state_finish;
 						state = fjson_tokener_state_eatws;
 						break;
 					} else if (c == '\\') {
-						printbuf_memappend_fast(tok->pb, case_start, str - case_start);
+						TOKENER_APPEND(tok->pb, case_start, str - case_start);
 						saved_state = fjson_tokener_state_string;
 						state = fjson_tokener_state_string_escape;
 						break;
 					}
 					if (!ADVANCE_CHAR(str, tok) || !PEEK_CHAR(c, tok)) {
-						printbuf_memappend_fast(tok->pb, case_start, str - case_start);
+						TOKENER_APPEND(tok->pb, case_start, str - case_start);
 						goto out;
 					}
 				}
@@ -508,7 +520,7 @@ redo_char:
 			case '"':
 			case '\\':
 			case '/':
-				printbuf_memappend_fast(tok->pb, &c, 1);
+				TOKENER_APPEND(tok->pb, &c, 1);
 				state = saved_state;
 				break;
 			case 'b':
@@ -517,15 +529,15 @@ redo_char:
 			case 't':
 			case 'f':
 				if (c == 'b')
-					printbuf_memappend_fast(tok->pb, "\b", 1);
+					TOKENER_APPEND(tok->pb, "\b", 1);
 				else if (c == 'n')
-					printbuf_memappend_fast(tok->pb, "\n", 1);
+					TOKENER_APPEND(tok->pb, "\n", 1);
 				else if (c == 'r')
-					printbuf_memappend_fast(tok->pb, "\r", 1);
+					TOKENER_APPEND(tok->pb, "\r", 1);
 				else if (c == 't')
-					printbuf_memappend_fast(tok->pb, "\t", 1);
+					TOKENER_APPEND(tok->pb, "\t", 1);
 				else if (c == 'f')
-					printbuf_memappend_fast(tok->pb, "\f", 1);
+					TOKENER_APPEND(tok->pb, "\f", 1);
 				state = saved_state;
 				break;
 			case 'u':
@@ -562,7 +574,7 @@ redo_char:
 									/* Hi surrogate was not followed by a low
 									 * surrogate */
 									/* Replace the hi and process the rest normally */
-									printbuf_memappend_fast(tok->pb,
+									TOKENER_APPEND(tok->pb,
 												(char *)
 												utf8_replacement_char,
 												3);
@@ -580,12 +592,12 @@ redo_char:
 
 							if (tok->ucs_char < 0x80) {
 								unescaped_utf[0] = tok->ucs_char;
-								printbuf_memappend_fast(tok->pb, (char *)unescaped_utf,
+								TOKENER_APPEND(tok->pb, (char *)unescaped_utf,
 											1);
 							} else if (tok->ucs_char < 0x800) {
 								unescaped_utf[0] = 0xc0 | (tok->ucs_char >> 6);
 								unescaped_utf[1] = 0x80 | (tok->ucs_char & 0x3f);
-								printbuf_memappend_fast(tok->pb, (char *)unescaped_utf,
+								TOKENER_APPEND(tok->pb, (char *)unescaped_utf,
 											2);
 							} else if (IS_HIGH_SURROGATE(tok->ucs_char)) {
 								/* Got a high surrogate.  Remember it and look for the
@@ -604,7 +616,7 @@ redo_char:
 									 */
 									if (!ADVANCE_CHAR(str, tok)
 									    || !ADVANCE_CHAR(str, tok)) {
-										printbuf_memappend_fast(tok->pb,
+										TOKENER_APPEND(tok->pb,
 													(char *)
 													utf8_replacement_char,
 													3);
@@ -614,7 +626,7 @@ redo_char:
 									 */
 									if (!ADVANCE_CHAR(str, tok)
 									    || !PEEK_CHAR(c, tok)) {
-										printbuf_memappend_fast(tok->pb,
+										TOKENER_APPEND(tok->pb,
 													(char *)
 													utf8_replacement_char,
 													3);
@@ -628,21 +640,21 @@ redo_char:
 									 * following it.  Put a replacement char in for
 									 * the hi surrogate and pretend we finished.
 									 */
-									printbuf_memappend_fast(tok->pb,
+									TOKENER_APPEND(tok->pb,
 												(char *)
 												utf8_replacement_char,
 												3);
 								}
 							} else if (IS_LOW_SURROGATE(tok->ucs_char)) {
 								/* Got a low surrogate not preceded by a high */
-								printbuf_memappend_fast(tok->pb,
+								TOKENER_APPEND(tok->pb,
 											(char *)utf8_replacement_char,
 											3);
 							} else if (tok->ucs_char < 0x10000) {
 								unescaped_utf[0] = 0xe0 | (tok->ucs_char >> 12);
 								unescaped_utf[1] = 0x80 | ((tok->ucs_char >> 6) & 0x3f);
 								unescaped_utf[2] = 0x80 | (tok->ucs_char & 0x3f);
-								printbuf_memappend_fast(tok->pb, (char *)unescaped_utf,
+								TOKENER_APPEND(tok->pb, (char *)unescaped_utf,
 											3);
 							} else if (tok->ucs_char < 0x110000) {
 								unescaped_utf[0] =
@@ -651,11 +663,11 @@ redo_char:
 								    0x80 | ((tok->ucs_char >> 12) & 0x3f);
 								unescaped_utf[2] = 0x80 | ((tok->ucs_char >> 6) & 0x3f);
 								unescaped_utf[3] = 0x80 | (tok->ucs_char & 0x3f);
-								printbuf_memappend_fast(tok->pb, (char *)unescaped_utf,
+								TOKENER_APPEND(tok->pb, (char *)unescaped_utf,
 											4);
 							} else {
 								/* Don't know what we got--insert the replacement char */
-								printbuf_memappend_fast(tok->pb,
+								TOKENER_APPEND(tok->pb,
 											(char *)utf8_replacement_char,
 											3);
 							}
@@ -668,7 +680,7 @@ redo_char:
 					}
 					if (!ADVANCE_CHAR(str, tok) || !PEEK_CHAR(c, tok)) {
 						if (got_hi_surrogate)	/* Clean up any pending chars */
-							printbuf_memappend_fast(tok->pb, (char *)utf8_replacement_char,
+							TOKENER_APPEND(tok->pb, (char *)utf8_replacement_char,
 										3);
 						goto out;
 					}
@@ -679,7 +691,7 @@ redo_char:
 		case fjson_tokener_state_boolean:
 			{
 				int size1, size2;
-				printbuf_memappend_fast(tok->pb, &c, 1);
+				TOKENER_APPEND(tok->pb, &c, 1);
 				size1 = fjson_min(tok->st_pos + 1, fjson_true_str_len);
 				size2 = fjson_min(tok->st_pos + 1, fjson_false_str_len);
 				if ((!(tok->flags & FJSON_TOKENER_STRICT) &&
@@ -754,12 +766,12 @@ redo_char:
 					}
 
 					if (!ADVANCE_CHAR(str, tok) || !PEEK_CHAR(c, tok)) {
-						printbuf_memappend_fast(tok->pb, case_start, case_len);
+						TOKENER_APPEND(tok->pb, case_start, case_len);
 						goto out;
 					}
 				}
 				if (case_len > 0)
-					printbuf_memappend_fast(tok->pb, case_start, case_len);
+					TOKENER_APPEND(tok->pb, case_start, case_len);
 
 				// Check for -Infinity
 				if (tok->pb->buf[0] == '-' && case_len == 1 && (c == 'i' || c == 'I')) {
@@ -855,19 +867,19 @@ redo_char:
 				const char *case_start = str;
 				while (1) {
 					if (c == tok->quote_char) {
-						printbuf_memappend_fast(tok->pb, case_start, str - case_start);
+						TOKENER_APPEND(tok->pb, case_start, str - case_start);
 						obj_field_name = strdup(tok->pb->buf);
 						saved_state = fjson_tokener_state_object_field_end;
 						state = fjson_tokener_state_eatws;
 						break;
 					} else if (c == '\\') {
-						printbuf_memappend_fast(tok->pb, case_start, str - case_start);
+						TOKENER_APPEND(tok->pb, case_start, str - case_start);
 						saved_state = fjson_tokener_state_object_field;
 						state = fjson_tokener_state_string_escape;
 						break;
 					}
 					if (!ADVANCE_CHAR(str, tok) || !PEEK_CHAR(c, tok)) {
-						printbuf_memappend_fast(tok->pb, case_start, str - case_start);
+						TOKENER_APPEND(tok->pb, case_start, str - case_start);
 						goto out;
 					}
 				}
@@ -932,6 +944,9 @@ out:
 		if (state != fjson_tokener_state_finish && saved_state != fjson_tokener_state_finish)
 			tok->err = fjson_tokener_error_parse_eof;
 	}
+	/* Preserve the buffer failure even when the append encountered EOF. */
+	if (tok->pb->error)
+		tok->err = fjson_tokener_error_size;
 #ifdef HAVE_SETLOCALE
 	setlocale(LC_NUMERIC, oldlocale);
 	if (oldlocale)

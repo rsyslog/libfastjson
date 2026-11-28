@@ -98,8 +98,63 @@ static void test_serialization(void)
 	}
 }
 
+
+static struct fjson_object *parse_input(struct fjson_tokener *tok,
+                                      const char *input, int chunked)
+{
+	struct fjson_object *obj = NULL;
+	if (!chunked)
+		return fjson_tokener_parse_ex(tok, input, -1);
+	for (size_t i = 0; i <= strlen(input); ++i) {
+		obj = fjson_tokener_parse_ex(tok, input + i, 1);
+		if (fjson_tokener_get_error(tok) != fjson_tokener_continue)
+			break;
+	}
+	return obj;
+}
+
+static void test_parser_buffer_failure(void)
+{
+	char text[200], input[500];
+	memset(text, 'x', sizeof(text) - 1);
+	text[sizeof(text) - 1] = '\0';
+	for (int key = 0; key <= 1; ++key) {
+		snprintf(input, sizeof(input), key ? "{\"%s\\n%s\":1}" : "[\"%s\\n%s\"]", text, text);
+		for (int chunked = 0; chunked <= 1; ++chunked) {
+			struct fjson_tokener *tok = fjson_tokener_new();
+			CHECK(tok != NULL);
+			realloc_count = 0; fail_at = 0;
+			struct fjson_object *obj = parse_input(tok, input, chunked);
+			CHECK(obj != NULL && fjson_tokener_get_error(tok) == fjson_tokener_success);
+			int grows = realloc_count;
+			CHECK(grows > 0);
+			char *expected = strdup(fjson_object_to_json_string(obj));
+			CHECK(expected != NULL);
+			fjson_object_put(obj);
+			fjson_tokener_free(tok);
+			for (int n = 1; n <= grows; ++n) {
+				tok = fjson_tokener_new();
+				CHECK(tok != NULL);
+				realloc_count = 0; fail_at = n;
+				obj = parse_input(tok, input, chunked);
+				CHECK(obj == NULL);
+				CHECK(fjson_tokener_get_error(tok) == fjson_tokener_error_size);
+				fail_at = 0;
+				fjson_tokener_reset(tok);
+				obj = parse_input(tok, input, chunked);
+				CHECK(obj != NULL && fjson_tokener_get_error(tok) == fjson_tokener_success);
+				CHECK(strcmp(fjson_object_to_json_string(obj), expected) == 0);
+				fjson_object_put(obj);
+				fjson_tokener_free(tok);
+			}
+			free(expected);
+		}
+	}
+}
+
 int main(void)
 {
 	test_serialization();
+	test_parser_buffer_failure();
 	return 0;
 }
