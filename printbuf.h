@@ -29,7 +29,7 @@ printbuf_new(void);
 
 /* As an optimization, printbuf_memappend_fast is defined as a macro
  * that handles copying data if the buffer is large enough; otherwise
- * it invokes printbuf_memappend_real() which performs the heavy
+ * it invokes printbuf_memappend() which performs the heavy
  * lifting of realloc()ing the buffer and copying data.
  * Your code should not use printbuf_memappend directly--use
  * printbuf_memappend_fast instead.

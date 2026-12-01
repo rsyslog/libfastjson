@@ -29,7 +29,7 @@ extern "C" {
  * knows it typically deals with larger strings, performance
  * can be improved by setting the initial size to a different
  * number, e.g. 1k. Note that this also means that memory
- * consumption can increase. How far entriely depens on the
+ * consumption can increase. How far entirely depends on the
  * application and its use of json-c.
  *
  * Note: each time this function is called, the initial size is
