@@ -1,591 +1,563 @@
-/*
- * Copyright (c) 2004, 2005 Metaparadigm Pte. Ltd.
- * Michael Clark <michael@metaparadigm.com>
- * Copyright (c) 2009 Hewlett-Packard Development Company, L.P.
- * Copyright (c) 2015 Rainer Gerhards
- * Copyright (c) 2016 Copernica BV
+/* JSON serialization to user-supplied write callbacks.
+ *
+ * This module implements the fjson_object_dump*(), fjson_object_size*()
+ * and fjson_object_write*() APIs. Its output is byte-for-byte identical
+ * to fjson_object_to_json_string_ext() for the same flags, but it does
+ * not need to build the whole string in memory first.
+ *
+ * Design notes:
+ * - Output is collected in a caller- or stack-supplied buffer and handed
+ *   to the write callback in as few calls as possible. Data that does
+ *   not fit into the buffer is passed through without an extra copy.
+ * - The object tree is walked iteratively with an explicit stack, so
+ *   deeply nested objects cannot exhaust the C call stack.
+ * - Size calculation runs the same walker in counting mode; no bytes
+ *   are copied in that case.
+ * - Once the callback accepts fewer bytes than offered, output stops.
+ *   The return value then is the number of bytes the callback accepted,
+ *   which always is a prefix of the full JSON text. Callers can detect
+ *   truncation by comparing it with fjson_object_size_ext().
+ *
+ * Copyright (c) 2026 Rainer Gerhards and Adiscon GmbH.
  *
  * This library is free software; you can redistribute it and/or modify
  * it under the terms of the MIT license. See COPYING for details.
- *
  */
-
 #include "config.h"
-
-/* this is a work-around until we manage to fix configure.ac */
-#ifndef _AIX
-#pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
-#endif
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-
-#ifdef HAVE_STDARG_H
-# include <stdarg.h>
-#else /* !HAVE_STDARG_H */
-# error Not enough var arg support!
-#endif /* HAVE_STDARG_H */
+#include <stdint.h>
 
 #include "json_object.h"
 #include "json_object_private.h"
 #include "json_object_iterator.h"
+#include "arraylist.h"
 
+/* size of the stack buffer used by the non-"buffered" dump functions */
+#define FJ_PRINT_DEFAULT_BUFSIZE 1024
+/* container nesting handled without heap allocation */
+#define FJ_PRINT_INLINE_DEPTH 32
 
-#if !defined(HAVE_SNPRINTF)
-# error You do not have snprintf on your system.
-#endif /* HAVE_SNPRINTF */
+/* ---------------------------------------------------------------------
+ * output sink
+ * ------------------------------------------------------------------ */
 
-#if !defined(HAVE_VASPRINTF)
-/* CAW: compliant version of vasprintf */
-/* Note: on OpenCSW, we have vasprintf() inside the headers, but not inside the lib.
- * So we need to use a different name, else we get issues with redefinitions. We
- * we solve this by using the macro below, which just renames the function BUT
- * does not affect the (variadic) arguments.
- * rgerhards, 2017-04-11
- */
-#define  vasprintf rs_vasprintf
-#ifndef _AIX
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-#endif
-static int rs_vasprintf(char **buf, const char *fmt, va_list ap)
-{
-	int chars;
-	char *b;
-	static char _T_emptybuffer = '\0';
-
-	if(!buf) { return -1; }
-
-	/* CAW: RAWR! We have to hope to god here that vsnprintf doesn't overwrite
-	   our buffer like on some 64bit sun systems.... but hey, its time to move on */
-	chars = vsnprintf(&_T_emptybuffer, 0, fmt, ap)+1;
-	if(chars < 0) { chars *= -1; } /* CAW: old glibc versions have this problem */
-
-	b = (char*)malloc(sizeof(char)*chars);
-	if(!b) { return -1; }
-
-	if((chars = vsprintf(b, fmt, ap)) < 0) {
-		free(b);
-	} else {
-		*buf = b;
-	}
-
-	return chars;
-}
-#ifndef _AIX
-#pragma GCC diagnostic pop
-#endif
-#endif /* !HAVE_VASPRINTF */
-
-/**
- *  Internal structure that we use for buffering the print output
- */
-struct buffer {
-	char *buffer;
-	size_t size;
-	size_t filled;
-	fjson_write_fn *overflow;
+struct fj_sink {
+	fjson_write_fn *func;	/* NULL: count only */
 	void *ptr;
+	char *buf;		/* may be NULL if cap == 0 */
+	size_t cap;
+	size_t used;
+	size_t total;		/* bytes accepted by func (or counted) */
+	int stopped;		/* short write or internal error */
 };
 
-/**
- *  Internal method to flush the buffer
- *  @param  buffer
- *  @return size_t
- */
-static size_t buffer_flush(struct buffer *buffer)
+static void
+sink_deliver(struct fj_sink *const s, const char *const data, const size_t len)
 {
-	// call the user-supplied overflow function
-	size_t result = buffer->overflow(buffer->ptr, buffer->buffer, buffer->filled);
+	size_t accepted;
 
-	// buffer is empty now
-	buffer->filled = 0;
-
-	// done
-	return result;
-}
-
-/**
- *  Internal method to append data to the buffer
- *  @param  buffer
- *  @param  data
- *  @param  size
- *  @return size_t
- */
-static size_t buffer_append(struct buffer *buffer, const char *data, size_t size)
-{
-	// return value
-	size_t result = 0;
-
-	// is the data to big to fit in the buffer?
-	if (buffer->filled + size > buffer->size)
-	{
-		// flush current buffer
-		if (buffer->filled > 0) result += buffer_flush(buffer);
-
-		// does it still not fit? then we pass it to the callback immediately
-		if (size > buffer->size) return result + buffer->overflow(buffer->ptr, data, size);
-	}
-
-	// append to the buffer
-	memcpy(buffer->buffer + buffer->filled, data, size);
-
-	// update buffer size
-	buffer->filled += size;
-
-	// done
-	return result;
-}
-
-/**
- *  Internal method to printf() into the buffer
- *  @param  buffer
- *  @param  format
- *  @param ...
- *  @return size_t
- */
-__attribute__((__format__(__printf__, 2, 3)))
-static size_t buffer_printf(struct buffer *buffer, const char *format, ...)
-{
-	// return value
-	size_t result = 0;
-
-	// variables used in this function
-	va_list arguments;
-	char *tmp;
-	int size;
-	size_t available;
-
-	// make sure we have sufficient room in our buffer
-	if (buffer->size - buffer->filled < 32 && buffer->filled > 0)
-		result += buffer_flush(buffer);
-
-	available = buffer->size - buffer->filled;
-	if (available > 0) {
-		// initialize varargs
-		va_start(arguments, format);
-
-		// write to the buffer
-		size = vsnprintf(buffer->buffer + buffer->filled, available, format, arguments);
-
-		// clean up varargs (it is not possible to reuse the vararg arguments later on,
-		// they have to be reset and possibly reinitialized later on)
-		va_end(arguments);
+	if (len == 0 || s->stopped)
+		return;
+	accepted = s->func(s->ptr, data, len);
+	if (accepted >= len) {
+		s->total += len;
 	} else {
-		// force use of a dynamically allocated buffer when there is no room
-		size = 0;
+		s->total += accepted;
+		s->stopped = 1;
+	}
+}
+
+static void
+sink_flush(struct fj_sink *const s)
+{
+	if (s->used > 0) {
+		const size_t n = s->used;
+		s->used = 0;
+		sink_deliver(s, s->buf, n);
+	}
+}
+
+static void
+sink_put(struct fj_sink *const s, const char *const data, const size_t len)
+{
+	if (s->stopped)
+		return;
+	if (s->func == NULL) {
+		s->total += len;
+		return;
+	}
+	if (len <= s->cap - s->used) {
+		memcpy(s->buf + s->used, data, len);
+		s->used += len;
+		return;
+	}
+	sink_flush(s);
+	if (len < s->cap) {
+		memcpy(s->buf, data, len);
+		s->used = len;
+	} else {
+		sink_deliver(s, data, len);
+	}
+}
+
+static inline void
+sink_putc(struct fj_sink *const s, const char c)
+{
+	if (s->func != NULL && !s->stopped && s->used < s->cap) {
+		s->buf[s->used++] = c;
+	} else {
+		sink_put(s, &c, 1);
+	}
+}
+
+#define SINK_PUTS(s, lit) sink_put((s), (lit), sizeof(lit) - 1)
+
+/* ---------------------------------------------------------------------
+ * scalar formatting
+ * ------------------------------------------------------------------ */
+
+/* 1 for every byte that must not appear verbatim inside a JSON string.
+ * Matches the escaping done by fjson_object_to_json_string_ext(),
+ * which also escapes the forward slash. */
+static const unsigned char esc_class[256] = {
+	['\0'] = 1, [0x01] = 1, [0x02] = 1, [0x03] = 1, [0x04] = 1, [0x05] = 1,
+	[0x06] = 1, [0x07] = 1, [0x08] = 1, [0x09] = 1, [0x0a] = 1, [0x0b] = 1,
+	[0x0c] = 1, [0x0d] = 1, [0x0e] = 1, [0x0f] = 1, [0x10] = 1, [0x11] = 1,
+	[0x12] = 1, [0x13] = 1, [0x14] = 1, [0x15] = 1, [0x16] = 1, [0x17] = 1,
+	[0x18] = 1, [0x19] = 1, [0x1a] = 1, [0x1b] = 1, [0x1c] = 1, [0x1d] = 1,
+	[0x1e] = 1, [0x1f] = 1, ['"'] = 1, ['\\'] = 1, ['/'] = 1
+};
+
+/* Emit the escaped form of a string. Like the string serializer in
+ * json_object.c, output ends at the first NUL byte; len bounds the
+ * scan so that a missing terminator cannot cause an overread. */
+static void
+put_escaped(struct fj_sink *const s, const char *const str, const size_t len)
+{
+	static const char hex[] = "0123456789abcdef";
+	const unsigned char *p = (const unsigned char *)str;
+	const unsigned char *const end = p + len;
+	const unsigned char *run = p;
+
+	while (p < end) {
+		const unsigned char c = *p;
+		if (!esc_class[c]) {
+			++p;
+			continue;
+		}
+		if (p != run)
+			sink_put(s, (const char *)run, (size_t)(p - run));
+		if (c == '\0')
+			return;
+		switch (c) {
+		case '"':  SINK_PUTS(s, "\\\""); break;
+		case '\\': SINK_PUTS(s, "\\\\"); break;
+		case '/':  SINK_PUTS(s, "\\/"); break;
+		case '\b': SINK_PUTS(s, "\\b"); break;
+		case '\f': SINK_PUTS(s, "\\f"); break;
+		case '\n': SINK_PUTS(s, "\\n"); break;
+		case '\r': SINK_PUTS(s, "\\r"); break;
+		case '\t': SINK_PUTS(s, "\\t"); break;
+		default: {
+			char u[6] = { '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0x0f] };
+			sink_put(s, u, sizeof(u));
+			break;
+		}
+		}
+		run = ++p;
+	}
+	if (p != run)
+		sink_put(s, (const char *)run, (size_t)(p - run));
+}
+
+static void
+put_string(struct fj_sink *const s, struct fjson_object *const jso)
+{
+	const int len = jso->o.c_string.len;
+	const char *const str = (len < LEN_DIRECT_STRING_DATA) ?
+		jso->o.c_string.str.data : jso->o.c_string.str.ptr;
+
+	sink_putc(s, '"');
+	if (len > 0 && str != NULL)
+		put_escaped(s, str, (size_t)len);
+	sink_putc(s, '"');
+}
+
+static void
+put_int(struct fj_sink *const s, const int64_t v)
+{
+	char digits[24];
+	char *p = digits + sizeof(digits);
+	/* negate in unsigned arithmetic: well-defined for INT64_MIN */
+	uint64_t u = (v < 0) ? (uint64_t)0 - (uint64_t)v : (uint64_t)v;
+
+	do {
+		*--p = (char)('0' + (u % 10));
+		u /= 10;
+	} while (u != 0);
+	if (v < 0)
+		*--p = '-';
+	sink_put(s, p, (size_t)(digits + sizeof(digits) - p));
+}
+
+/* Must produce exactly what fjson_object_double_to_json_string() does. */
+static void
+put_double(struct fj_sink *const s, struct fjson_object *const jso, const int flags)
+{
+	const double d = jso->o.c_double.value;
+	char buf[128];
+	char *dot;
+	int len;
+
+	if (jso->o.c_double.source != NULL) {
+		sink_put(s, jso->o.c_double.source, strlen(jso->o.c_double.source));
+		return;
+	}
+	if (isnan(d)) {
+		SINK_PUTS(s, "NaN");
+		return;
+	}
+	if (isinf(d)) {
+		if (d > 0)
+			SINK_PUTS(s, "Infinity");
+		else
+			SINK_PUTS(s, "-Infinity");
+		return;
 	}
 
-	// was this all successful?
-	if (size >= 0 && size < (int)available)
 	{
-		// this was a major success
-		buffer->filled += size;
+		double ipart;
+		len = snprintf(buf, sizeof(buf),
+			(modf(d, &ipart) == 0) ? "%.17g.0" : "%.17g", d);
 	}
-	else if (size > 0 && size < (int)buffer->size)
-	{
-		// there was not enough room in the buffer, but it would have been enough if
-		// we would have been able to use the entire buffer, so we reset the buffer,
-		// and retry the whole procedure
-		result += buffer_flush(buffer);
+	if (len < 0)
+		return;
+	if ((size_t)len >= sizeof(buf))
+		len = (int)sizeof(buf) - 1;
 
-		// buffer is empty now, we can retry, start with the vararg initialization
-		va_start(arguments, format);
-
-		// format into the buffer, again
-		buffer->filled += vsnprintf(buffer->buffer + buffer->filled,
-			buffer->size - buffer->filled, format, arguments);
-
-		// clean up varargs
-		va_end(arguments);
-	}
+	/* some locales use a decimal comma; JSON requires a dot */
+	dot = memchr(buf, ',', (size_t)len);
+	if (dot != NULL)
+		*dot = '.';
 	else
-	{
-		// our own buffer is not big enough to fit the text, we are going to use
-		// a dynamically allocated buffer using vasprintf(), init varargs first
-		va_start(arguments, format);
+		dot = memchr(buf, '.', (size_t)len);
 
-		// use dynamically allocated vasprintf() call
-		size = vasprintf(&tmp, format, arguments);
-
-		// clean up varargs
-		va_end(arguments);
-
-		// was this a success?
-		if (size > 0) result += buffer_append(buffer, tmp, size);
-
-		// deallocate the memory
-		if (size >= 0) free(tmp);
-	}
-
-	// done
-	return result;
-}
-
-/* Forward declaration of the write function */
-static size_t write(struct fjson_object *jso, int level, int flags, struct buffer *buffer);
-
-/**
- *  helper for accessing the optimized string data component in fjson_object
- *  @param  jso
- *  @return
- */
-static const char *get_string_component(struct fjson_object *jso)
-{
-	return (jso->o.c_string.len < LEN_DIRECT_STRING_DATA) ?
-		   jso->o.c_string.str.data : jso->o.c_string.str.ptr;
-}
-
-/**
- *  string escaping
- *
- *  String escaping is a surprisingly performance intense operation.
- *  I spent many hours in the profiler, and the root problem seems
- *  to be that there is no easy way to detect the character classes
- *  that need to be escaped, where the root cause is that these
- *  characters are spread all over the ascii table. I tried
- *  several approaches, including call tables, re-structuring
- *  the case condition, different types of if conditions and
- *  reordering the if conditions. What worked out best is this:
- *  The regular case is that a character must not be escaped. So
- *  we want to process that as fast as possible. In order to
- *  detect this as quickly as possible, we have a lookup table
- *  that tells us if a char needs escaping ("needsEscape", below).
- *  This table has a spot for each ascii code. Note that it uses
- *  chars, because anything larger causes worse cache operation
- *  and anything smaller requires bit indexing and masking
- *  operations, which are also comparatively costly. So plain
- *  chars work best. What we then do is a single lookup into the
- *  table to detect if we need to escape a character. If we need,
- *  we go into the depth of actual escape detection. But if we
- *  do NOT need to escape, we just quickly advance the index
- *  and are done with that char. Note that it may look like the
- *  extra table lookup costs performance, but right the contrary
- *  is the case. We get amore than 30% performance increase due
- *  to it (compared to the latest version of the code that did not
- *  do the lookups).
- *  rgerhards@adiscon.com, 2015-11-18
- *  using now external char_needsEscape array. -- rgerhards, 2016-11-30
- */
-extern const char char_needsEscape[256];
-
-/**
- *  Function to escape a string
- *  @param  str     the string to be escaped
- *  @param  buffer  the internal buffer to write to
- *  @return size_t  number of bytes written
- */
-static size_t escape(const char *str, struct buffer *buffer)
-{
-	size_t result = 0;
-	const char *start_offset = str;
-	while(1) { /* broken below on 0-byte */
-		if(char_needsEscape[*((unsigned char*)str)]) {
-			if(*str == '\0') break;
-			if(str != start_offset) result += buffer_append(buffer, start_offset, str - start_offset);
-			switch(*str) {
-			case '\b':  result += buffer_append(buffer, "\\b", 2); break;
-			case '\n':  result += buffer_append(buffer, "\\n", 2); break;
-			case '\r':  result += buffer_append(buffer, "\\r", 2); break;
-			case '\t':  result += buffer_append(buffer, "\\t", 2); break;
-			case '\f':  result += buffer_append(buffer, "\\f", 2); break;
-			case '"':   result += buffer_append(buffer, "\\\"", 2); break;
-			case '\\':  result += buffer_append(buffer, "\\\\", 2); break;
-			case '/':   result += buffer_append(buffer, "\\/", 2); break;
-			default:
-				result += buffer_printf(buffer, "\\u00%c%c",
-					fjson_hex_chars[*str >> 4], fjson_hex_chars[*str & 0xf]);
-				break;
-			}
-			start_offset = ++str;
-		} else
-			++str;
-	}
-	if(str != start_offset) result += buffer_append(buffer, start_offset, str - start_offset);
-	return result;
-}
-
-/* add indentation */
-
-static size_t indent(int level, int flags, struct buffer *buffer)
-{
-	// result variable, and loop counter
-	size_t result = 0;
-	int i;
-
-	// skip if pretty-printing is not needed
-	if (!(flags & FJSON_TO_STRING_PRETTY)) return 0;
-
-	// iterate to add the spaces
-	for (i = 0; i < level; ++i)
-	{
-		// write a tab or two spaces
-		if (flags & FJSON_TO_STRING_PRETTY_TAB) result += buffer_append(buffer, "\t", 1);
-		else result += buffer_append(buffer, "  ", 2);
-	}
-
-	// done
-	return result;
-}
-
-/* write a json object */
-
-static size_t write_object(struct fjson_object* jso, int level, int flags, struct buffer *buffer)
-{
-	int had_children = 0;
-	size_t result = 0;
-
-	result += buffer_append(buffer, "{" /*}*/, 1);
-	if (flags & FJSON_TO_STRING_PRETTY) result += buffer_append(buffer, "\n", 1);
-	struct fjson_object_iterator it = fjson_object_iter_begin(jso);
-	struct fjson_object_iterator itEnd = fjson_object_iter_end(jso);
-	while (!fjson_object_iter_equal(&it, &itEnd)) {
-		if (had_children)
-		{
-			result += buffer_append(buffer, ",", 1);
-			if (flags & FJSON_TO_STRING_PRETTY) result += buffer_append(buffer, "\n", 1);
+	if (dot != NULL && (flags & FJSON_TO_STRING_NOZERO)) {
+		/* drop trailing zeros, but keep at least one digit after
+		 * the dot */
+		char *last = dot + 1;
+		char *q;
+		for (q = dot + 1; q < buf + len; ++q) {
+			if (*q != '0')
+				last = q;
 		}
-		had_children = 1;
-		if (flags & FJSON_TO_STRING_SPACED) result += buffer_append(buffer, " ", 1);
-		result += indent(level+1, flags, buffer);
-		result += buffer_append(buffer, "\"", 1);
-		result += escape(fjson_object_iter_peek_name(&it), buffer);
-		if (flags & FJSON_TO_STRING_SPACED) result += buffer_append(buffer, "\": ", 3);
-		else result += buffer_append(buffer, "\":", 2);
-		result += write(fjson_object_iter_peek_value(&it), level+1, flags, buffer);
-		fjson_object_iter_next(&it);
+		len = (int)(last + 1 - buf);
 	}
-	if (flags & FJSON_TO_STRING_PRETTY)
-	{
-		if (had_children) result += buffer_append(buffer, "\n", 1);
-		result += indent(level, flags, buffer);
-	}
-	if (flags & FJSON_TO_STRING_SPACED) result += buffer_append(buffer, /*{*/ " }", 2);
-	else result += buffer_append(buffer, /*{*/ "}", 1);
-	return result;
+	sink_put(s, buf, (size_t)len);
 }
 
-/* write a json boolean */
+/* ---------------------------------------------------------------------
+ * layout helpers
+ * ------------------------------------------------------------------ */
 
-static size_t write_boolean(struct fjson_object* jso, struct buffer *buffer)
+static void
+put_indent(struct fj_sink *const s, const int level, const int flags)
 {
-	if (jso->o.c_boolean) return buffer_append(buffer, "true", 4);
-	else return buffer_append(buffer, "false", 5);
-}
+	static const char spaces[] = "                                ";
+	static const char tabs[] = "\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t";
+	const char *fill;
+	size_t chunk;
+	size_t n;
 
-/* write a json int */
-
-static size_t write_int(struct fjson_object* jso, struct buffer *buffer)
-{
-	// printf into the buffer
-	return buffer_printf(buffer, "%" PRId64, jso->o.c_int64);
-}
-
-/* write a json floating point */
-
-static size_t write_double(struct fjson_object* jso, int flags, struct buffer *buffer)
-{
-	// return value for the function
-	size_t result = 0;
-
-	// helper functions to fix the output
-	char *buf, *p, *q;
-
-	// needed for modf()
-	double dummy;
-
-	// if the original value is set, we reuse that
-	if (jso->o.c_double.source) return buffer_append(buffer, jso->o.c_double.source, strlen(jso->o.c_double.source));
-
-	/* Although JSON RFC does not support
-	 * NaN or Infinity as numeric values
-	 * ECMA 262 section 9.8.1 defines
-	 * how to handle these cases as strings
-	 */
-	if(isnan(jso->o.c_double.value)) return buffer_append(buffer, "NaN", 3);
-	if(isinf(jso->o.c_double.value)) return buffer_printf(buffer, jso->o.c_double.value > 0 ? "Infinity" : "-Infinity");
-
-	// store the beginning of the buffer (this is where buffer_printf() will most likely write)
-	buf = buffer->buffer + buffer->filled;
-
-	// write to the buffer
-	result = buffer_printf(buffer, (modf(jso->o.c_double.value, &dummy)==0)?"%.17g.0":"%.17g", jso->o.c_double.value);
-
-	// if the buffer got flushed
-	if (buffer->buffer + buffer->filled < buf) buf = buffer->buffer;
-
-	// if localization stuff caused "," to be generated instead of "."
-	// @todo is there not a nicer way to work around that???
-	p = strchr(buf, ',');
-	if (p) {
-		*p = '.';
+	if (!(flags & FJSON_TO_STRING_PRETTY) || level <= 0)
+		return;
+	if (flags & FJSON_TO_STRING_PRETTY_TAB) {
+		fill = tabs;
+		chunk = sizeof(tabs) - 1;
+		n = (size_t)level;
 	} else {
-		p = strchr(buf, '.');
+		fill = spaces;
+		chunk = sizeof(spaces) - 1;
+		n = (size_t)level * 2;
 	}
-
-	// remove trailing zero's
-	if (p && (flags & FJSON_TO_STRING_NOZERO)) {
-		/* last useful digit, always keep 1 zero */
-		p++;
-		for (q=p ; *q ; q++) {
-			if (*q!='0') p=q;
-		}
-		/* drop trailing zeroes */
-		buffer->filled = p - buffer->buffer;
+	while (n > 0 && !s->stopped) {
+		const size_t k = (n < chunk) ? n : chunk;
+		sink_put(s, fill, k);
+		n -= k;
 	}
-
-	// done
-	return result;
 }
 
-/* write a json string */
+/* ---------------------------------------------------------------------
+ * tree walker
+ * ------------------------------------------------------------------ */
 
-static size_t write_string(struct fjson_object* jso, struct buffer *buffer)
+struct fj_frame {
+	struct fjson_object *jso;
+	int is_object;
+	int had_children;
+	union {
+		struct {
+			struct fjson_object_iterator it;
+			struct fjson_object_iterator end;
+		} obj;
+		int idx;
+	} pos;
+};
+
+struct fj_stack {
+	struct fj_frame *frames;
+	size_t depth;
+	size_t cap;
+	struct fj_frame inline_frames[FJ_PRINT_INLINE_DEPTH];
+};
+
+static struct fj_frame *
+stack_push(struct fj_stack *const st)
 {
-	return buffer_append(buffer, "\"", 1) + escape(get_string_component(jso), buffer) + buffer_append(buffer, "\"", 1);
+	if (st->depth == st->cap) {
+		const size_t ncap = st->cap * 2;
+		struct fj_frame *nf;
+
+		if (ncap <= st->cap || ncap > SIZE_MAX / sizeof(*nf))
+			return NULL;
+		if (st->frames == st->inline_frames) {
+			nf = malloc(ncap * sizeof(*nf));
+			if (nf != NULL)
+				memcpy(nf, st->frames, st->depth * sizeof(*nf));
+		} else {
+			nf = realloc(st->frames, ncap * sizeof(*nf));
+		}
+		if (nf == NULL)
+			return NULL;
+		st->frames = nf;
+		st->cap = ncap;
+	}
+	return &st->frames[st->depth++];
 }
 
-/* write a json array */
-
-static size_t write_array(struct fjson_object* jso, int level, int flags, struct buffer *buffer)
+/* Opens a container: writes its opening bracket and pushes a frame.
+ * Returns 0 on success, -1 if the frame could not be allocated. */
+static int
+open_container(struct fj_sink *const s, struct fj_stack *const st,
+	struct fjson_object *const jso, const int flags)
 {
-	int had_children = 0;
-	int ii;
-	size_t result = 0;
-	result += buffer_append(buffer, "[", 1);
-	if (flags & FJSON_TO_STRING_PRETTY) result += buffer_append(buffer, "\n", 1);
-	for(ii=0; ii < fjson_object_array_length(jso); ii++)
-	{
-		if (had_children)
-		{
-			result += buffer_append(buffer, ",", 1);
-			if (flags & FJSON_TO_STRING_PRETTY) result += buffer_append(buffer, "\n", 1);
-		}
-		had_children = 1;
-		if (flags & FJSON_TO_STRING_SPACED) result += buffer_append(buffer, " ", 1);
-		result += indent(level + 1, flags, buffer);
-		result += write(fjson_object_array_get_idx(jso, ii), level+1, flags, buffer);
+	struct fj_frame *const f = stack_push(st);
+
+	if (f == NULL)
+		return -1;
+	f->jso = jso;
+	f->had_children = 0;
+	if (jso->o_type == fjson_type_object) {
+		f->is_object = 1;
+		f->pos.obj.it = fjson_object_iter_begin(jso);
+		f->pos.obj.end = fjson_object_iter_end(jso);
+		sink_putc(s, '{');
+	} else {
+		f->is_object = 0;
+		f->pos.idx = 0;
+		sink_putc(s, '[');
 	}
 	if (flags & FJSON_TO_STRING_PRETTY)
-	{
-		if (had_children) result += buffer_append(buffer, "\n", 1);
-		result += indent(level, flags, buffer);
+		sink_putc(s, '\n');
+	return 0;
+}
+
+/* Writes a value. Containers are opened and left on the stack for the
+ * main loop; returns -1 on allocation failure. */
+static int
+put_value(struct fj_sink *const s, struct fj_stack *const st,
+	struct fjson_object *const jso, const int flags)
+{
+	if (jso == NULL) {
+		SINK_PUTS(s, "null");
+		return 0;
+	}
+	switch (jso->o_type) {
+	case fjson_type_null:
+		SINK_PUTS(s, "null");
+		break;
+	case fjson_type_boolean:
+		if (jso->o.c_boolean)
+			SINK_PUTS(s, "true");
+		else
+			SINK_PUTS(s, "false");
+		break;
+	case fjson_type_int:
+		put_int(s, jso->o.c_int64);
+		break;
+	case fjson_type_double:
+		put_double(s, jso, flags);
+		break;
+	case fjson_type_string:
+		put_string(s, jso);
+		break;
+	case fjson_type_object:
+	case fjson_type_array:
+		return open_container(s, st, jso, flags);
+	default:
+		SINK_PUTS(s, "null");
+		break;
+	}
+	return 0;
+}
+
+static void
+serialize(struct fj_sink *const s, struct fjson_object *const root, const int flags)
+{
+	struct fj_stack st;
+
+	st.frames = st.inline_frames;
+	st.depth = 0;
+	st.cap = FJ_PRINT_INLINE_DEPTH;
+
+	if (put_value(s, &st, root, flags) != 0)
+		s->stopped = 1;
+
+	while (st.depth > 0 && !s->stopped) {
+		struct fj_frame *const f = &st.frames[st.depth - 1];
+		/* level of the container; its children are one deeper */
+		const int level = (int)st.depth - 1;
+		struct fjson_object *child = NULL;
+		const char *key = NULL;
+		int have_child = 0;
+
+		if (f->is_object) {
+			if (!fjson_object_iter_equal(&f->pos.obj.it, &f->pos.obj.end)) {
+				key = fjson_object_iter_peek_name(&f->pos.obj.it);
+				child = fjson_object_iter_peek_value(&f->pos.obj.it);
+				fjson_object_iter_next(&f->pos.obj.it);
+				have_child = 1;
+			}
+		} else {
+			const struct array_list *const arr = f->jso->o.c_array;
+			if (arr != NULL && f->pos.idx < arr->length) {
+				child = (struct fjson_object *)arr->array[f->pos.idx++];
+				have_child = 1;
+			}
+		}
+
+		if (!have_child) {
+			const int is_object = f->is_object;
+			if (flags & FJSON_TO_STRING_PRETTY) {
+				if (f->had_children)
+					sink_putc(s, '\n');
+				put_indent(s, level, flags);
+			}
+			if (flags & FJSON_TO_STRING_SPACED)
+				sink_putc(s, ' ');
+			sink_putc(s, is_object ? '}' : ']');
+			--st.depth;
+			continue;
+		}
+
+		if (f->had_children) {
+			sink_putc(s, ',');
+			if (flags & FJSON_TO_STRING_PRETTY)
+				sink_putc(s, '\n');
+		}
+		f->had_children = 1;
+		if (flags & FJSON_TO_STRING_SPACED)
+			sink_putc(s, ' ');
+		put_indent(s, level + 1, flags);
+		if (f->is_object) {
+			sink_putc(s, '"');
+			if (key != NULL)
+				put_escaped(s, key, strlen(key));
+			if (flags & FJSON_TO_STRING_SPACED)
+				SINK_PUTS(s, "\": ");
+			else
+				SINK_PUTS(s, "\":");
+		}
+		/* note: f may be invalidated by a push inside put_value */
+		if (put_value(s, &st, child, flags) != 0)
+			s->stopped = 1;
 	}
 
-	if (flags & FJSON_TO_STRING_SPACED) result += buffer_append(buffer, " ]", 2);
-	else result += buffer_append(buffer, "]", 1);
-	return result;
+	if (st.frames != st.inline_frames)
+		free(st.frames);
 }
 
-/* write a json value */
+/* ---------------------------------------------------------------------
+ * public API
+ * ------------------------------------------------------------------ */
 
-static size_t write(struct fjson_object *jso, int level, int flags, struct buffer *buffer)
+size_t
+fjson_object_dump_buffered(struct fjson_object *const obj, const int flags,
+	char *const temp, const size_t size, fjson_write_fn *const func, void *const ptr)
 {
-	// if object is not set
-	if (!jso) return buffer_append(buffer, "null", 4);
+	struct fj_sink s;
 
-	// check type
-	switch(jso->o_type) {
-	case fjson_type_null:       return buffer_append(buffer, "null", 4);
-	case fjson_type_boolean:    return write_boolean(jso, buffer);
-	case fjson_type_double:     return write_double(jso, flags, buffer);
-	case fjson_type_int:        return write_int(jso, buffer);
-	case fjson_type_object:     return write_object(jso, level, flags, buffer);
-	case fjson_type_array:      return write_array(jso, level, flags, buffer);
-	case fjson_type_string:     return write_string(jso, buffer);
-	default:                    return 0;
-	}
+	if (func == NULL)
+		return 0;
+	s.func = func;
+	s.ptr = ptr;
+	s.buf = (temp != NULL) ? temp : NULL;
+	s.cap = (temp != NULL) ? size : 0;
+	s.used = 0;
+	s.total = 0;
+	s.stopped = 0;
+
+	serialize(&s, obj, flags);
+	sink_flush(&s);
+	return s.total;
 }
 
-/* wrapper around fwrite() that has the same signature as fjson_write_fn */
-
-static size_t fwrite_wrapper(void *ptr, const char *buffer, size_t size)
+size_t
+fjson_object_dump_ext(struct fjson_object *const obj, const int flags,
+	fjson_write_fn *const func, void *const ptr)
 {
-	return fwrite(buffer, 1, size, ptr);
+	char buf[FJ_PRINT_DEFAULT_BUFSIZE];
+	return fjson_object_dump_buffered(obj, flags, buf, sizeof(buf), func, ptr);
 }
 
-/* dummy output function that does not output, but is used to calculate the size */
-
-static size_t calculate(void __attribute__((unused)) *ptr, const char __attribute__((unused)) *buffer, size_t size)
+size_t
+fjson_object_dump(struct fjson_object *const obj, fjson_write_fn *const func, void *const ptr)
 {
-	return size;
+	return fjson_object_dump_ext(obj, FJSON_TO_STRING_SPACED, func, ptr);
 }
 
-/* extended dump to which the helper buffer can be passed */
-
-size_t fjson_object_dump_buffered(struct fjson_object *jso, int flags, char *temp,
-size_t size, fjson_write_fn *func, void *ptr)
+size_t
+fjson_object_size_ext(struct fjson_object *const obj, const int flags)
 {
-	// construct a buffer
-	struct buffer object;
+	struct fj_sink s;
 
-	// initialize the properties
-	object.buffer = temp;
-	object.size = size;
-	object.filled = 0;
-	object.overflow = func;
-	object.ptr = ptr;
-
-	// write the value
-	size_t result = write(jso, 0, flags, &object);
-
-	// ready if buffer is now empty
-	if (object.size == 0) return result;
-
-	// flush the buffer
-	return result + buffer_flush(&object);
+	s.func = NULL;
+	s.ptr = NULL;
+	s.buf = NULL;
+	s.cap = 0;
+	s.used = 0;
+	s.total = 0;
+	s.stopped = 0;
+	serialize(&s, obj, flags);
+	return s.total;
 }
 
-/* extended dump function to string */
-
-size_t fjson_object_dump_ext(struct fjson_object *jso, int flags, fjson_write_fn *func, void *ptr)
+size_t
+fjson_object_size(struct fjson_object *const obj)
 {
-	// create a local 1k buffer on the stack
-	char buffer[1024];
-
-	// pass on to the other function
-	return fjson_object_dump_buffered(jso, flags, buffer, 1024, func, ptr);
+	return fjson_object_size_ext(obj, FJSON_TO_STRING_SPACED);
 }
 
-/* more simple write function */
-
-size_t fjson_object_dump(struct fjson_object *jso, fjson_write_fn *func, void *ptr)
+static size_t
+file_write_cb(void *const ptr, const char *const data, const size_t len)
 {
-	// write the value
-	return fjson_object_dump_ext(jso, FJSON_TO_STRING_SPACED, func, ptr);
+	return fwrite(data, 1, len, (FILE *)ptr);
 }
 
-/* extended function to calculate the size */
-
-size_t fjson_object_size_ext(struct fjson_object *jso, int flags)
+size_t
+fjson_object_write_ext(struct fjson_object *const obj, const int flags, FILE *const fp)
 {
-	// write the value with a dummy function (this is a simple implementation that
-	// can later be optimized in a pure size-calculating function)
-	return fjson_object_dump_ext(jso, flags, &calculate, NULL);
+	if (fp == NULL)
+		return 0;
+	return fjson_object_dump_ext(obj, flags, file_write_cb, fp);
 }
 
-/* function to calculate the size */
-
-size_t fjson_object_size(struct fjson_object *jso)
+size_t
+fjson_object_write(struct fjson_object *const obj, FILE *const fp)
 {
-	// write the value with a dummy function (this is a simple implementation that
-	// can later be optimized in a pure size-calculating function)
-	return fjson_object_dump(jso, &calculate, NULL);
+	return fjson_object_write_ext(obj, FJSON_TO_STRING_SPACED, fp);
 }
-
-/* write to a file* */
-
-size_t fjson_object_write(struct fjson_object *obj, FILE *fp)
-{
-	return fjson_object_dump_ext(obj, FJSON_TO_STRING_SPACED, fwrite_wrapper, fp);
-}
-
-/* write to a file with custom output flags */
-
-size_t fjson_object_write_ext(struct fjson_object *obj, int flags, FILE *fp)
-{
-	return fjson_object_dump_ext(obj, flags, fwrite_wrapper, fp);
-}
-
