@@ -237,7 +237,7 @@ extern size_t fjson_object_dump_ext(struct fjson_object *obj, int flags, fjson_w
 /**
  * Dump function that uses a user-supplied temporary buffer for dumping the
  * json. Both the above declared fjson_object_dump() and fjson_object_dump_ext()
- * functions uses an internal buffer of 128 bytes that is first filled before
+ * functions use an internal buffer of 1024 bytes that is first filled before
  * the user-supplied function is called. This buffer prevents that many calls
  * to the callback function are done for single quotes, comma's and curly
  * braces. All these calls are first buffered and grouped into a single call
@@ -252,6 +252,10 @@ extern size_t fjson_object_dump_ext(struct fjson_object *obj, int flags, fjson_w
  * @param size size of your temporary buffer; temp may be NULL when size is zero
  * @param func your function that will be called to write the data
  * @param ptr pointer that will be passed as first argument to your function
+ * @returns number of bytes accepted by func. If func accepts fewer bytes
+ * than it was passed, output stops; the bytes accepted so far always form
+ * a prefix of the complete JSON text, so truncation can be detected by
+ * comparing the result with fjson_object_size_ext().
  */
 extern size_t fjson_object_dump_buffered(struct fjson_object *obj, int flags, char *temp,
 size_t size, fjson_write_fn *func, void *ptr);

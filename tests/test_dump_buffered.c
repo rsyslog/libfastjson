@@ -55,6 +55,7 @@ new_document(void)
 	CHK(fjson_object_array_add(values, NULL) == 0);
 	fjson_object_object_add(
 		document, "name", fjson_object_new_string("a\"b\n"));
+	CHK(fjson_object_array_add(values, fjson_object_new_double(0.5)) == 0);
 	fjson_object_object_add(document, "values", values);
 	return document;
 }
@@ -98,9 +99,9 @@ check_file_write(struct fjson_object *document, int flags, const char *expected)
 int main(void)
 {
 	static const char plain[] =
-		"{\"name\":\"a\\\"b\\n\",\"values\":[1,true,null]}";
+		"{\"name\":\"a\\\"b\\n\",\"values\":[1,true,null,0.5]}";
 	static const char spaced[] =
-		"{ \"name\": \"a\\\"b\\n\", \"values\": [ 1, true, null ] }";
+		"{ \"name\": \"a\\\"b\\n\", \"values\": [ 1, true, null, 0.5 ] }";
 	const size_t sizes[] = {
 		0, 1, 2, 3, 4, 7, 8,
 		sizeof(plain) - 2, sizeof(plain) - 1, sizeof(plain)
@@ -136,10 +137,12 @@ int main(void)
 	written = fjson_object_dump_buffered(
 		document, FJSON_TO_STRING_PLAIN,
 		temp, sizeof(temp), append, &output);
+	/* a short write stops the output: what was accepted is a prefix */
 	CHK(!output.overflow);
-	CHK(output.calls > 1);
+	CHK(output.calls == 1);
 	CHK(written == output.filled);
-	CHK(written < strlen(plain));
+	CHK(written == 1);
+	CHK(memcmp(output.data, plain, written) == 0);
 
 	memset(&output, 0, sizeof(output));
 	output.reject = 1;
@@ -148,7 +151,7 @@ int main(void)
 		temp, sizeof(temp), append, &output);
 	CHK(written == 0);
 	CHK(output.filled == 0);
-	CHK(output.calls > 0);
+	CHK(output.calls == 1);
 
 	fjson_object_put(document);
 	puts("OK");
