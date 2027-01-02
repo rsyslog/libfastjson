@@ -172,7 +172,7 @@ int printbuf_memset(struct printbuf *pb, int offset, int charvalue, int len)
 /* CAW: compliant version of vasprintf */
 /* Note: on OpenCSW, we have vasprintf() inside the headers, but not inside the lib.
  * So we need to use a different name, else we get issues with redefinitions. We
- * we solve this by using the macro below, which just renames the function BUT
+ * solve this by using the macro below, which just renames the function BUT
  * does not affect the (variadic) arguments.
  * rgerhards, 2017-04-11
  */

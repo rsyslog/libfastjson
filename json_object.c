@@ -95,7 +95,7 @@ get_string_component(struct fjson_object *jso)
  * do NOT need to escape, we just quickly advance the index
  * and are done with that char. Note that it may look like the
  * extra table lookup costs performance, but right the contrary
- * is the case. We get amore than 30% performance increase due
+ * is the case. We get more than 30% performance increase due
  * to it (compared to the latest version of the code that did not
  * do the lookups).
  * rgerhards@adiscon.com, 2015-11-18

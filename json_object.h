@@ -29,10 +29,10 @@ extern "C" {
 
 #define FJSON_OBJECT_DEF_HASH_ENTRIES 16
 /* number of subjects within a children page. One page is allocated
- * with each json object, and extensions are alwas done in page
+ * with each json object, and extensions are always done in page
  * size increments. The size should be a compromise between not
  * wasting too much space but also not doing too frequent mallocs.
- * note: each page *entry* currently needs ~20 Bytes (x64). If this
+ * note: each page *entry* currently needs ~24 Bytes (x64). If this
  * is important, check the actual number (sizeof(struct _fjson_child)).
  */
 #define FJSON_OBJECT_CHLD_PG_SIZE 8
@@ -74,7 +74,7 @@ extern "C" {
 /**
  * A flag for the fjson_object_object_add_ex function which
  * causes the value to be added without a check if it already exists.
- * Note: it is the responsibilty of the caller to ensure that no
+ * Note: it is the responsibility of the caller to ensure that no
  * key is added multiple times. If this is done, results are
  * unpredictable. While this option is somewhat dangerous, it
  * permits potentially large performance savings in code that
@@ -89,7 +89,7 @@ extern "C" {
  * potentially huge performance win (malloc, strdup and
  * free are usually performance hogs). It is acceptable to
  * use this flag for keys in non-constant memory blocks if
- * the caller ensure that the memory holding the key lives
+ * the caller ensures that the memory holding the key lives
  * longer than the corresponding json object. However, this
  * is somewhat dangerous and should only be done if really
  * justified.
@@ -237,7 +237,7 @@ extern size_t fjson_object_dump_ext(struct fjson_object *obj, int flags, fjson_w
 /**
  * Dump function that uses a user-supplied temporary buffer for dumping the
  * json. Both the above declared fjson_object_dump() and fjson_object_dump_ext()
- * functions uses an internal buffer of 128 bytes that is first filled before
+ * functions use an internal buffer of 1024 bytes that is first filled before
  * the user-supplied function is called. This buffer prevents that many calls
  * to the callback function are done for single quotes, comma's and curly
  * braces. All these calls are first buffered and grouped into a single call
@@ -492,7 +492,7 @@ extern int fjson_object_array_add(struct fjson_object *obj,
 extern int fjson_object_array_put_idx(struct fjson_object *obj, int idx,
 					 struct fjson_object *val);
 
-/** Get the element at specificed index of the array (a fjson_object of type fjson_type_array)
+/** Get the element at specified index of the array (a fjson_object of type fjson_type_array)
  * @param obj the fjson_object instance
  * @param idx the index to get the element at
  * @returns the fjson_object at the specified index (or NULL)
@@ -513,10 +513,10 @@ extern struct fjson_object* fjson_object_new_boolean(fjson_bool b);
 /** Get the fjson_bool value of a fjson_object
  *
  * The type is coerced to a fjson_bool if the passed object is not a fjson_bool.
- * integer and double objects will return FALSE if there value is zero
+ * integer and double objects will return FALSE if their value is zero
  * or TRUE otherwise. If the passed object is a string it will return
- * TRUE if it has a non zero length. If any other object type is passed
- * TRUE will be returned if the object is not NULL.
+ * TRUE if it has a non zero length. For NULL, object and array values
+ * FALSE is returned.
  *
  * @param obj the fjson_object instance
  * @returns a fjson_bool
@@ -546,12 +546,13 @@ extern struct fjson_object* fjson_object_new_int64(int64_t i);
  *
  * The type is coerced to a int if the passed object is not a int.
  * double objects will return their integer conversion. Strings will be
- * parsed as an integer. If no conversion exists then 0 is returned
- * and errno is set to EINVAL. null is equivalent to 0 (no error values set)
+ * parsed as an integer. If no conversion exists then 0 is returned.
+ * null is equivalent to 0.
  *
  * Note that integers are stored internally as 64-bit values.
- * If the value of too big or too small to fit into 32-bit, INT32_MAX or
- * INT32_MIN are returned, respectively.
+ * If the value is too big or too small to fit into 32-bit, INT32_MAX or
+ * INT32_MIN are returned, respectively. This also applies to double
+ * values; NaN is returned as 0.
  *
  * @param obj the fjson_object instance
  * @returns an int
@@ -562,12 +563,12 @@ extern int32_t fjson_object_get_int(struct fjson_object *obj);
  *
  * The type is coerced to a int if the passed object is not a int.
  * double objects will return their integer conversion. Strings will be
- * parsed as an integer. If no conversion exists then 0 is returned
- * and errno is set to EINVAL. null is equivalent to 0 (no error values set)
+ * parsed as an integer. If no conversion exists then 0 is returned.
+ * null is equivalent to 0.
  *
  * Note that integers are stored internally as 64-bit values.
- * If the value of too big or too small to fit into unsigned 32-bit
- * representation, UINT32_MAX or UINT32_MIN are returned, respectively.
+ * If the value is too big or too small to fit into unsigned 32-bit
+ * representation, UINT32_MAX or 0 are returned, respectively.
  *
  * @param obj the fjson_object instance
  * @returns an int
@@ -577,7 +578,8 @@ extern uint32_t fjson_object_get_uint(struct fjson_object *obj);
 /** Get the int value of a fjson_object
  *
  * The type is coerced to a int64 if the passed object is not a int64.
- * double objects will return their int64 conversion. Strings will be
+ * double objects will return their int64 conversion, saturated to
+ * INT64_MIN/INT64_MAX (NaN is returned as 0). Strings will be
  * parsed as an int64. If no conversion exists then 0 is returned.
  *
  * NOTE: Set errno to 0 directly before a call to this function to determine
@@ -618,21 +620,9 @@ extern struct fjson_object* fjson_object_new_double_s(double d, const char *ds);
  *
  * The type is coerced to a double if the passed object is not a double.
  * integer objects will return their double conversion. Strings will be
- * parsed as a double. If no conversion exists then 0.0 is returned and
- * errno is set to EINVAL. null is equivalent to 0 (no error values set)
- *
- * If the value is too big to fit in a double, then the value is set to
- * the closest infinity with errno set to ERANGE. If strings cannot be
- * converted to their double value, then EINVAL is set & NaN is returned.
- *
- * Arrays of length 0 are interpreted as 0 (with no error flags set).
- * Arrays of length 1 are effectively cast to the equivalent object and
- * converted using the above rules.  All other arrays set the error to
- * EINVAL & return NaN.
- *
- * NOTE: Set errno to 0 directly before a call to this function to
- * determine whether or not conversion was successful (it does not clear
- * the value for you).
+ * parsed as a double. If no conversion exists (including strings that
+ * are not completely numeric, or that are out of the range of a double)
+ * then 0.0 is returned. null, objects and arrays are returned as 0.0.
  *
  * @param obj the fjson_object instance
  * @returns a double floating point number

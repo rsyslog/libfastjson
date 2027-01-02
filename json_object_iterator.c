@@ -1,6 +1,6 @@
 /**
 *******************************************************************************
-* @file fjson_object_iterator.c
+* @file json_object_iterator.c
 *
 * Copyright (c) 2009-2012 Hewlett-Packard Development Company, L.P.
 * Copyright (c) 2016 Adiscon GmbH

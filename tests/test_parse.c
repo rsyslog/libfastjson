@@ -181,7 +181,7 @@ static void test_verbose_parse(void)
 	/* b/c the string starts with 'f' parsing return a boolean error */
 	CHK (error == fjson_tokener_error_parse_boolean);
 
-	printf("fjson_tokener_parse_versbose() OK\n");
+	printf("fjson_tokener_parse_verbose() OK\n");
 }
 
 struct incremental_step {

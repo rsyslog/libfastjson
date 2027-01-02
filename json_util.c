@@ -67,7 +67,7 @@ struct fjson_object* fjson_object_from_fd(int fd)
 	int ret;
 
 	if(!(pb = printbuf_new())) {
-		MC_ERROR("fjson_object_from_file: printbuf_new failed\n");
+		MC_ERROR("fjson_object_from_fd: printbuf_new failed\n");
 		return NULL;
 	}
 	while((ret = read(fd, buf, FJSON_FILE_BUF_SIZE)) > 0) {
@@ -282,7 +282,7 @@ const char *fjson_type_to_name(enum fjson_type o_type)
 	int o_type_int = (int)o_type;
 	if (o_type_int < 0 || o_type_int >= (int)NELEM(fjson_type_name))
 	{
-		MC_ERROR("fjson_type_to_name: type %d is out of range [0,%zu]\n", o_type, NELEM(fjson_type_name));
+		MC_ERROR("fjson_type_to_name: type %d is out of range [0,%zu]\n", o_type, NELEM(fjson_type_name) - 1);
 		return NULL;
 	}
 	return fjson_type_name[o_type];

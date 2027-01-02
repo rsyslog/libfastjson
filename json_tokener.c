@@ -224,7 +224,7 @@ fjson_tokener_parse_verbose(const char *const str,
 	)
 
 /* ADVANCE_CHAR() macro:
- *   Incrementes str & tok->char_offset.
+ *   Increments str & tok->char_offset.
  *   For convenience of existing conditionals, returns the old value of c (0 on eof)
  *   Implicit inputs:  c var
  */
@@ -568,7 +568,7 @@ redo_char:
 												3);
 								}
 								got_hi_surrogate = 0;
-								/* clang static analyzer thins that got_hi_surrogate
+								/* clang static analyzer thinks that got_hi_surrogate
 								 * is never read, * however, it is read on each
 								 * iteration. So I assume clang has a false positive.
 								 * We use the otherwise nonsense statement below to
@@ -589,7 +589,7 @@ redo_char:
 											2);
 							} else if (IS_HIGH_SURROGATE(tok->ucs_char)) {
 								/* Got a high surrogate.  Remember it and look for the
-								 * the beginning of another sequence, which should be the
+								 * beginning of another sequence, which should be the
 								 * low surrogate.
 								 */
 								got_hi_surrogate = tok->ucs_char;
