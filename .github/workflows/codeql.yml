@@ -28,6 +28,10 @@ permissions: {}
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
+    # Mirrors of this repository must not repeat the scheduled scan.
+    if: >-
+      github.event_name != 'schedule' ||
+      github.repository == 'rsyslog/libfastjson'
     runs-on: ubuntu-latest
     permissions:
       actions: read  # CodeQL reads Actions metadata for workflow analysis.

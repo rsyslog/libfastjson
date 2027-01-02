@@ -44,7 +44,11 @@ jobs:
 
   daily:
     name: daily parser and serializer fuzzing
-    if: github.event_name != 'pull_request'
+    # Mirrors of this repository must not repeat the scheduled campaign.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'schedule' &&
+      github.repository == 'rsyslog/libfastjson')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
