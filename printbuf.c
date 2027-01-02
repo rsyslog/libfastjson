@@ -45,6 +45,7 @@ struct printbuf* printbuf_new(void)
 	/* note: *ALL* data items must be initialized! */
 	p->size = printbuf_initial_size;
 	p->bpos = 0;
+	p->error = 0;
 	if(!(p->buf = (char*)malloc(p->size))) {
 		free(p);
 		return NULL;
@@ -70,8 +71,10 @@ static int printbuf_extend(struct printbuf *p, int min_size)
 		return 0;
 
 	/* Prevent signed integer overflows with large buffers. */
-	if (min_size > INT_MAX - 8)
+	if (min_size > INT_MAX - 8) {
+		p->error = 1;
 		return -1;
+	}
 	if (p->size > INT_MAX / 2)
 		new_size = min_size + 8;
 	else {
@@ -84,8 +87,10 @@ static int printbuf_extend(struct printbuf *p, int min_size)
 	  "bpos=%d min_size=%d old_size=%d new_size=%d\n",
 	  p->bpos, min_size, p->size, new_size);
 #endif /* PRINTBUF_DEBUG */
-	if(!(t = (char*)realloc(p->buf, new_size)))
+	if(!(t = (char*)realloc(p->buf, new_size))) {
+		p->error = 1;
 		return -1;
+	}
 	p->size = new_size;
 	p->buf = t;
 	return 0;
@@ -93,16 +98,20 @@ static int printbuf_extend(struct printbuf *p, int min_size)
 
 int printbuf_memappend(struct printbuf *p, const char *buf, int size)
 {
-	/* Prevent signed integer overflows with large buffers. */
-	if (size > INT_MAX - p->bpos - 1)
+	if (p->error)
 		return -1;
+	/* Prevent signed integer overflows with large buffers. */
+	if (size < 0 || size > INT_MAX - p->bpos - 1) {
+		p->error = 1;
+		return -1;
+	}
 	if (p->size <= p->bpos + size + 1) {
 		if (printbuf_extend(p, p->bpos + size + 1) < 0)
 			return -1;
 	}
 	if(size > 1)
 		memcpy(p->buf + p->bpos, buf, size);
-	else
+	else if (size == 1)
 		p->buf[p->bpos]= *buf;
 	p->bpos += size;
 	p->buf[p->bpos]= '\0';
@@ -112,9 +121,14 @@ int printbuf_memappend(struct printbuf *p, const char *buf, int size)
 /* same as printbuf_memappend(), but contains some performance enhancements */
 void printbuf_memappend_no_nul(struct printbuf *p, const char *buf, const int size)
 {
+	if (p->error)
+		return;
+	if (size < 0 || size > INT_MAX - p->bpos) {
+		p->error = 1;
+		return;
+	}
 	if (p->size <= p->bpos + size) {
 		if (printbuf_extend(p, p->bpos + size) < 0)
-			/* ignore new data, best we can do */
 			return;
 	}
 	memcpy(p->buf + p->bpos, buf, size);
@@ -124,9 +138,14 @@ void printbuf_memappend_no_nul(struct printbuf *p, const char *buf, const int si
 /* add a single character to printbuf */
 void printbuf_memappend_char(struct printbuf *p, const char c)
 {
+	if (p->error)
+		return;
+	if (p->bpos == INT_MAX) {
+		p->error = 1;
+		return;
+	}
 	if (p->size <= p->bpos + 1) {
 		if (printbuf_extend(p, p->bpos + 1) < 0)
-			/* ignore new data, best we can do */
 			return;
 	}
 	p->buf[p->bpos++]= c;
@@ -134,9 +153,15 @@ void printbuf_memappend_char(struct printbuf *p, const char c)
 
 void printbuf_terminate_string(struct printbuf *const p)
 {
+	if (p->error)
+		return;
+	if (p->bpos == INT_MAX) {
+		p->error = 1;
+		return;
+	}
 	if (p->size <= p->bpos + 1) {
 		if (printbuf_extend(p, p->bpos + 1) < 0)
-			--p->bpos; /* overwrite last byte, best we can do */
+			return;
 	}
 	p->buf[p->bpos]= '\0';
 }
@@ -145,11 +170,15 @@ int printbuf_memset(struct printbuf *pb, int offset, int charvalue, int len)
 {
 	int size_needed;
 
+	if (pb->error)
+		return -1;
 	if (offset == -1)
 		offset = pb->bpos;
 	/* Prevent signed integer overflows with large buffers. */
-	if (len > INT_MAX - offset)
+	if (len < 0 || offset < 0 || len > INT_MAX - offset) {
+		pb->error = 1;
 		return -1;
+	}
 	size_needed = offset + len;
 	if (pb->size < size_needed)
 	{
@@ -217,6 +246,8 @@ int sprintbuf(struct printbuf *p, const char *msg, ...)
 	int size;
 	char buf[128];
 
+	if (p->error)
+		return -1;
 	/* user stack buffer first */
 	va_start(ap, msg);
 	size = vsnprintf(buf, 128, msg, ap);
@@ -225,21 +256,25 @@ int sprintbuf(struct printbuf *p, const char *msg, ...)
 	with vasprintf.  Note: some implementation of vsnprintf return -1
 	if output is truncated whereas some return the number of bytes that
 	would have been written - this code handles both cases. */
-	if(size == -1 || size > 127) {
+	if(size < 0 || size > 127) {
 		va_start(ap, msg);
-		if((size = vasprintf(&t, msg, ap)) < 0) { va_end(ap); return -1; }
+		if((size = vasprintf(&t, msg, ap)) < 0) {
+			va_end(ap);
+			p->error = 1;
+			return -1;
+		}
 		va_end(ap);
-		printbuf_memappend(p, t, size);
+		size = printbuf_memappend(p, t, size);
 		free(t);
 		return size;
 	} else {
-		printbuf_memappend(p, buf, size);
-		return size;
+		return printbuf_memappend(p, buf, size);
 	}
 }
 
 void printbuf_reset(struct printbuf *p)
 {
+	p->error = 0;
 	p->buf[0] = '\0';
 	p->bpos = 0;
 }

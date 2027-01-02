@@ -32,6 +32,7 @@ enum fjson_tokener_error {
 	fjson_tokener_error_parse_object_value_sep,
 	fjson_tokener_error_parse_string,
 	fjson_tokener_error_parse_comment,
+	/* Input size limit or token buffer allocation/size failure. */
 	fjson_tokener_error_size
 };
 
